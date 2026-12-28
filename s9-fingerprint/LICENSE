@@ -1,0 +1,41 @@
+Two licences apply, as in Scion's kernel (a fork of HakiOS), which this code is made for:
+
+1. Kernel code: everything under files/drivers/, the patches 01, 02 and 03, and patches/xnu-finger-unlock.patch are under the
+   Apple Public Source License, Version 2.0 (LICENSE.APSL).
+2. Everything else (files/userland/, files/tools/, files/docs/, apply.sh, patches/04-ios-side.patch) is under the MIT License
+   below. inject_sb.c, which patch 04 changes, also has lines under the Apple Public Source License: see Scion's NOTICE.
+
+Samsung's and Apple's own software is not included and is not licensed by this.
+
+----------------------------------------------------------------------------------------------
+
+MIT License below.
+
+Third-party components and their licenses are listed in NOTICE. Apple's operating system and its
+firmware images (IPSW), Apple's trademarks and the phone's own firmware are not part of this
+repository and are not licensed by it; every user obtains them from their own device and their own
+copy of the firmware.
+
+----------------------------------------------------------------------------------------------
+
+MIT License
+
+Copyright (c) 2025-2026 the HakiOS authors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

@@ -1,0 +1,121 @@
+diff --git a/drivers/core/hakios.exec.c b/drivers/core/hakios.exec.c
+index aa1193b..49d9965 100644
+--- a/drivers/core/hakios.exec.c
++++ b/drivers/core/hakios.exec.c
+@@ -93,7 +93,7 @@ hakios_exec_applog_path(int fd, const char *path)
+  * from a job description, which is why the kernel adds this one. Set once by our init (from
+  * etc/inject.conf) before it hands over to launchd.
+  */
+-static char exec_inject_conf[512];
++static char exec_inject_conf[1024];
+ SYSCTL_STRING(_kern, OID_AUTO, exec_inject, CTLFLAG_RW | CTLFLAG_LOCKED, exec_inject_conf, sizeof(exec_inject_conf),
+     "LIBRARY NAME... [; LIBRARY NAME...]: programs started with the library inserted");
+ 
+diff --git a/drivers/core/hakios.stubs.c b/drivers/core/hakios.stubs.c
+index eaf4975..2765ad1 100644
+--- a/drivers/core/hakios.stubs.c
++++ b/drivers/core/hakios.stubs.c
+@@ -28,6 +28,7 @@
+ #include <sys/hakios.max98512.h>
+ #include <sys/hakios.net.h>
+ #include <sys/hakios.sensors.h>
++#include "hakios.dark.h"
+ #include <sys/hakios.sta.h>
+ #include <sys/hakios.virtio_blk.h>
+ 
+@@ -142,6 +143,7 @@ const char *hakios_exynos_camera_shot(__unused uint32_t n, __unused int pattern)
+ #endif
+ #ifndef HAKIOS_EXYNOS_TEE
+ void hakios_exynos_tee_init(void) {}
++void hakios_exynos_finger_lit(void) {}                              /* no fingerprint reader to prepare */
+ #endif
+ #ifndef HAKIOS_SHANNON
+ void hakios_shannon_init(void);
+@@ -246,6 +248,10 @@ int hakios_s6e3ha8_power(bool on);
+ int hakios_s6e3ha8_power(__unused bool on) { return ENODEV; }    /* no panel driver: the screen as iOS draws it */
+ #endif
+ 
++#ifndef HAKIOS_S6E3HA8
++bool hakios_panel_asleep(void) { return false; }                  /* no panel driver: never asleep */
++#endif
++
+ #ifndef HAKIOS_EXYNOS_POWEROFF
+ void hakios_exynos_halt_off(__unused boolean_t reboot) {}  /* a halt hands the phone to the loader, as it always did */
+ #endif
+diff --git a/drivers/display/panel/hakios.s6e3ha8.c b/drivers/display/panel/hakios.s6e3ha8.c
+index 806ade7..07db3e9 100644
+--- a/drivers/display/panel/hakios.s6e3ha8.c
++++ b/drivers/display/panel/hakios.s6e3ha8.c
+@@ -119,6 +119,7 @@
+ #include <sys/hakios.xnu.h>
+ #include <dev/hakios.drivers.h>
+ #include "hakios.dev_strict.h"
++#include "hakios.dark.h"
+ 
+ extern int hakios_panel_register(const char *name, int (*set)(int level));     /* hakios.backlight.cpp */
+ 
+@@ -646,6 +647,13 @@ hakios_s6e3ha8_blank(int (*say_as)(const char *, ...))
+ static uint32_t panel_sleep;
+ static bool panel_asleep;
+ 
++/* for the fingerprint reader (hakios.exynos_tee.c), without the panel's lock: a wake takes some time with it held */
++bool
++hakios_panel_asleep(void)
++{
++	return __atomic_load_n(&panel_asleep, __ATOMIC_ACQUIRE);
++}
++
+ int hakios_s6e3ha8_power(bool on);
+ 
+ int
+@@ -674,6 +682,7 @@ hakios_s6e3ha8_power(bool on)
+ 		panel_asleep = true;
+ 		level = panel_level;
+ 	} else {
++		hakios_exynos_finger_lit();
+ 		first = dsim_send(key1_on, sizeof(key1_on)) && dsim_send(sleep_out, sizeof(sleep_out));
+ 		first = dsim_send(key1_off, sizeof(key1_off)) && first;
+ 		delay(30 * 1000);               /* Samsung's 10 ms, and a frame more */
+diff --git a/drivers/map b/drivers/map
+index e9a8f7a..9e90b6f 100644
+--- a/drivers/map
++++ b/drivers/map
+@@ -115,6 +115,7 @@ core     bsd/dev/hakios.version.c
+ core     bsd/dev/hakios.platform.c
+ core     bsd/dev/hakios.dev_strict.h
+ core     bsd/dev/hakios.stubs.c
++core     bsd/dev/hakios.dark.h
+ core     bsd/dev/hakios.systrace.c
+ core     bsd/dev/hakios.exec.c
+ soc/exynos bsd/dev/hakios.exynos_hsi2c.c
+@@ -124,6 +125,9 @@ soc/exynos bsd/dev/hakios.soc_runtime.c
+ soc/exynos bsd/dev/hakios.exynos_m3.c
+ soc/exynos bsd/dev/hakios.exynos_tee.c
+ soc/exynos bsd/dev/hakios.exynos_tee_der.h
++soc/exynos bsd/dev/hakios.exynos_tee_bio.h
++soc/exynos bsd/dev/hakios.exynos_srpmb.h
++soc/exynos bsd/dev/hakios.fptest.h
+ usb      bsd/dev/hakios.dwc3.c
+ usb      bsd/dev/hakios.usb_acm.h
+ usb      bsd/dev/hakios.usb_glue.h
+diff --git a/drivers/soc/conf b/drivers/soc/conf
+index f5bd162..a6fc9c0 100644
+--- a/drivers/soc/conf
++++ b/drivers/soc/conf
+@@ -18,12 +18,15 @@ driver EXYNOS_ACPM
+ 
+ driver EXYNOS_TEE
+ 	file    bsd/dev/hakios.exynos_tee.c
++	requires BCM4361_BT
+ 	default n
+ 	help    the Galaxy S9's secure OS asked whether it is there (tee_probe=1: the info fastcall on core 0, read only) and
+ 	help    started as far as its own state (tee_probe=2: the init call on a static block, the init values, an N-SIQ, the
+ 	help    state polled with yields, 30 s at most). tee_probe=3: one MCP round, a harmless TA from the phone's own VENDOR
+ 	help    opened and closed. tee_probe=4: Samsung's keymaster TA for one test, an HMAC key's blob in /private/var and an
+-	help    HMAC of a test value; neither has run on a phone. Every answer logged; no daemon, no RPMB, no EFS.
++	help    HMAC of a test value; tee_probe=5: the fingerprint reader's two parts opened; tee_probe=6: the reader powered,
++	help    prepared, a finger saved and recognised. The Fingerprint application, Settings and the lock screen ask for the
++	help    same through kern.hakios.fptest (hakios.fptest.h). RPMB is only read; no EFS.
+ 	help    Off unless asked, in nobody's default line
+ 
+ driver EXYNOS_M3

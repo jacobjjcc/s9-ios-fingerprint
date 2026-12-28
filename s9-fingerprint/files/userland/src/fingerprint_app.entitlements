@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+	What HakiosFingerprint.app is signed with: the same three as src/gps_app.entitlements. kern.hakios.fptest needs none of
+	them: the kernel looks at the program's path (hakios.dev_strict.h).
+-->
+<plist version="1.0">
+<dict>
+	<key>application-identifier</key>
+	<string>com.hakios.fingerprint</string>
+	<key>com.apple.private.security.no-container</key>
+	<true/>
+	<key>platform-application</key>
+	<true/>
+</dict>
+</plist>
