@@ -1,0 +1,458 @@
+diff --git a/drivers/storage/ufs/hakios.ufshc.c b/drivers/storage/ufs/hakios.ufshc.c
+index d9085ec..9b617f4 100644
+--- a/drivers/storage/ufs/hakios.ufshc.c
++++ b/drivers/storage/ufs/hakios.ufshc.c
+@@ -79,8 +79,12 @@
+  *                controller from reset; WRITE(10)/WRITE(16) (FUA allowed) and SYNCHRONIZE CACHE(10)
+  *                only into the one window ufshc_open_window() opened -- one logical unit, one range
+  *                of blocks, the partition ufs_native_write= names -- and never anything else
+- *   never        any other well-known unit (REPORT LUNS, BOOT, RPMB), task management, query writes,
+- *                UNMAP, FORMAT UNIT, WRITE BUFFER, SECURITY PROTOCOL, MODE SELECT, data host to
++ *   own mode, only inside ufshc_rpmb_read()
++ *                to the RPMB unit (0xC4): SECURITY PROTOCOL OUT of one message that asks to read data or the
++ *                write counter (the message itself is checked in the slot's buffer, hc_place), SECURITY PROTOCOL
++ *                IN of the answer, and REQUEST SENSE. Never a message that writes data or the key
++ *   never        any other well-known unit (REPORT LUNS, BOOT), task management, query writes,
++ *                UNMAP, FORMAT UNIT, WRITE BUFFER, SECURITY PROTOCOL otherwise, MODE SELECT, data host to
+  *                device outside the window, the W flag outside it
+  * It is tried at the probe on made-up commands that must pass or be refused.
+  *
+@@ -918,9 +922,19 @@ hc_whitelist_selftest(void)
+ 		/* a window on a unit that is never written */
+ 		{ 5, UPIU_COMMAND, UPIU_FLAG_WRITE, 1, 0, { 0x2a, 0, 0, 0, 0x03, 0xe8, 0, 0, 1 }, 4096, UTRD_DD_OUT, false, "WRITE(10) of LUN 1, a unit never written" },
+ 		{ 5, UPIU_COMMAND, 0, 1, 0, { 0x35 }, 0, UTRD_DD_NONE, false, "SYNCHRONIZE CACHE(10) of LUN 1, a unit never written" },
++		/* while the RPMB unit is read */
++		{ 6, UPIU_COMMAND, UPIU_FLAG_WRITE, 0xc4, 0, { 0xb5, 0xec, 0, 1, 0, 0, 0, 0, 2, 0 }, 512, UTRD_DD_OUT, true, "a message to RPMB" },
++		{ 6, UPIU_COMMAND, UPIU_FLAG_READ, 0xc4, 0, { 0xa2, 0xec, 0, 1, 0, 0, 0, 0, 2, 0 }, 512, UTRD_DD_IN, true, "an answer from RPMB" },
++		{ 6, UPIU_COMMAND, UPIU_FLAG_WRITE, 0xc4, 0, { 0xb5, 0xec, 0, 1, 0, 0, 0, 0, 4, 0 }, 1024, UTRD_DD_OUT, false, "two frames to RPMB" },
++		{ 6, UPIU_COMMAND, UPIU_FLAG_WRITE, 0xc4, 0, { 0xb5, 0, 0, 1, 0, 0, 0, 0, 2, 0 }, 512, UTRD_DD_OUT, false, "another security protocol to RPMB" },
++		{ 6, UPIU_COMMAND, UPIU_FLAG_WRITE, 0xc4, 0, { 0x2a, 0, 0, 0, 0, 0, 0, 0, 1 }, 4096, UTRD_DD_OUT, false, "WRITE(10) of RPMB" },
++		{ 6, UPIU_COMMAND, UPIU_FLAG_WRITE, 0, 0, { 0xb5, 0xec, 0, 1, 0, 0, 0, 0, 2, 0 }, 512, UTRD_DD_OUT, false, "a message to LUN 0" },
++		{ 6, UPIU_COMMAND, UPIU_FLAG_WRITE, 0xb0, 0, { 0xb5, 0xec, 0, 1, 0, 0, 0, 0, 2, 0 }, 512, UTRD_DD_OUT, false, "a message to the BOOT unit" },
++		{ 3, UPIU_COMMAND, UPIU_FLAG_WRITE, 0xc4, 0, { 0xb5, 0xec, 0, 1, 0, 0, 0, 0, 2, 0 }, 512, UTRD_DD_OUT, false, "a message to RPMB, otherwise" },
++		{ 3, UPIU_COMMAND, UPIU_FLAG_READ, 0xc4, 0, { 0xa2, 0xec, 0, 1, 0, 0, 0, 0, 2, 0 }, 512, UTRD_DD_IN, false, "an answer from RPMB, otherwise" },
+ 	};
+ 	static const struct hc_deny test_deny[1] = { { .lun = 0, .first = 1050, .blocks = 10, .what = "protected: TEST" } };
+-	struct hc_policy pol[6] = {
++	struct hc_policy pol[7] = {
+ 		{ .read_luns = 1 },
+ 		{ .read_luns = 3, .control = true, .window = true, .w_lun = 0, .w_first = 1000, .w_blocks = 100 },
+ 		{ .read_luns = 3, .control = true, .device_init = true },
+@@ -928,6 +942,7 @@ hc_whitelist_selftest(void)
+ 		  .deny_luns = 2, .deny = test_deny, .ndeny = 1 },
+ 		{ .read_luns = 3, .control = true, .window = true, .w_lun = 0, .w_first = 1000, .w_blocks = 100, .ro = true },
+ 		{ .read_luns = 3, .control = true, .window = true, .w_lun = 1, .w_first = 1000, .w_blocks = 100, .deny_luns = 2 },
++		{ .read_luns = 3, .control = true, .window = true, .w_lun = 0, .w_first = 1000, .w_blocks = 100, .rpmb = true },
+ 	};
+ 	bool right = true;
+ 	unsigned passed_n = 0, refused_n = 0;
+@@ -1011,6 +1026,15 @@ hc_place(struct hc_slot *s, const struct hc_cmd *c, uint32_t bytes)
+ 		hc_say("ufs: native: slot %u: %u bytes do not fit its buffer or its PRD table\n", s->number, bytes);
+ 		return EINVAL;
+ 	}
++	if (c->upiu[0] == UPIU_COMMAND && c->upiu[16] == 0xb5) {
++		const char *why = bytes == RPMB_FRAME ? hc_rpmb_refusal(s->data) : "a message to RPMB that is not one frame";
++
++		if (why != NULL) {
++			hc_refused++;
++			hc_say("ufs: native: REFUSED (%s); it goes into no slot\n", why);
++			return EPERM;
++		}
++	}
+ 	hc_put(s->ucd, c->upiu, sizeof(c->upiu));
+ 	for (uint32_t i = sizeof(c->upiu) / 4; i < soc->prdt_offset / 4; i++) {
+ 		s->ucd[i] = 0;
+@@ -1935,6 +1959,106 @@ ufshc_sync(void)
+ 	return e;
+ }
+ 
++/*
++ * What the RPMB unit answered to the command just run in slot 0: 0, EAGAIN (a unit attention or busy: ask again) or EIO.
++ * Not hc_scsi_result(): Linux's ufshcd looks at no unit number and no residual in a response, and a difference there is no
++ * reason to throw an RPMB answer away, whose signature the secure world checks. They are only told.
++ */
++static int
++hc_rpmb_result(struct hc_slot *s, struct ufshc_rpmb_said *said)
++{
++	volatile const uint8_t *r = (volatile const uint8_t *)s->ucd + hc_soc->rsp_offset, *sense = r + 34;
++	uint32_t seg = (uint32_t)r[10] << 8 | r[11], sense_len;
++
++	for (uint32_t i = 0; i < sizeof(said->response); i++) {
++		said->response[i] = r[i];
++	}
++	said->ocs = s->utrd[2] & 0xff;
++	said->key = said->asc = said->ascq = 0;
++	if (said->ocs != OCS_SUCCESS || (r[0] & 0x3f) != UPIU_RESPONSE || r[3] != s->number) {
++		return EIO;
++	}
++	if (r[7] == 0) {
++		return r[6] == 0 ? 0 : EIO;
++	}
++	if (r[7] == 0x02 && seg >= 2 + 14 && seg <= hc_soc->rsp_length - 32) {
++		sense_len = (uint32_t)r[32] << 8 | r[33];
++		if (sense_len >= 14 && sense_len <= seg - 2) {
++			said->key = sense[2] & 0xf;
++			said->asc = sense[12];
++			said->ascq = sense[13];
++		}
++	}
++	/* CHECK CONDITION with a unit attention, BUSY, TASK SET FULL */
++	return (r[7] == 0x02 && said->key == 6) || r[7] == 0x08 || r[7] == 0x28 ? EAGAIN : EIO;
++}
++
++/*
++ * One read of the RPMB unit, for the secure world, which made the message and alone can tell whether the answer is genuine
++ * (hakios.exynos_srpmb.h): frame, 512 bytes, to the unit; `bytes` of its answer back. Only a message that reads: see
++ * hc_rpmb_refusal(). All under hc_ctl_lock, so that nothing else of this kernel comes between the commands at the unit.
++ *
++ * The commands are those of Samsung's kernel (scsi_ioctl.c srpmb_scsi_ioctl): REQUEST SENSE, whatever comes of it, then the
++ * message, then the answer. It sends no TEST UNIT READY to this unit, so neither does this. A read changes nothing, so all of
++ * it is done again after a unit attention.
++ */
++int
++ufshc_rpmb_read(const uint8_t *frame, uint8_t *answer, uint32_t bytes, struct ufshc_rpmb_said *said)
++{
++	static const uint8_t sense[6] = { 0x03, 0, 0, 0, 18, 0 };
++	struct hc_slot *s = &hc_slots[SLOT_CONTROL];
++	struct hc_cmd c;
++	int e = EAGAIN;
++
++	bzero(said, sizeof(*said));
++	if (hc_mode != HC_OWN || !hc_usable || !hc_in || hc_dead || hc_closed) {
++		return ENXIO;
++	}
++	if (bytes == 0 || bytes % RPMB_FRAME != 0 || bytes > RPMB_FRAMES_MAX * RPMB_FRAME || bytes > s->data_size) {
++		return EINVAL;
++	}
++	if (hc_rpmb_refusal(frame) != NULL) {
++		return EPERM;
++	}
++	lck_mtx_lock(&hc_ctl_lock);
++	hc_pol.rpmb = true;
++	while (e == EAGAIN && said->tries < 5) {
++		if (said->tries++ != 0) {
++			IOSleep(2);
++		}
++		said->command = 0x03;
++		hc_make_scsi(&c, LUN_RPMB, SLOT_CONTROL, sense, sizeof(sense), 18);
++		e = hc_run0(&c, 18, "RPMB: REQUEST SENSE");
++		if (e != 0) {
++			break;
++		}
++		(void)hc_rpmb_result(s, said);
++		said->command = 0xb5;
++		memcpy(s->data, frame, RPMB_FRAME);
++		hc_make_rpmb(&c, SLOT_CONTROL, true, RPMB_FRAME);
++		e = hc_run0(&c, RPMB_FRAME, "RPMB: a read's message");
++		if (e == 0) {
++			e = hc_rpmb_result(s, said);
++		}
++		if (e != 0) {
++			continue;
++		}
++		said->command = 0xa2;
++		bzero(s->data, bytes);
++		hc_make_rpmb(&c, SLOT_CONTROL, false, bytes);
++		e = hc_run0(&c, bytes, "RPMB: the answer");
++		if (e == 0) {
++			e = hc_rpmb_result(s, said);
++		}
++	}
++	if (e == 0) {
++		memcpy(answer, s->data, bytes);
++	}
++	hc_pol.rpmb = false;
++	lck_mtx_unlock(&hc_ctl_lock);
++	return e;
++}
++
+ /* ---- shared mode: the proof, and the switches ---- */
+ 
+ /* UEFI's slot 0 holds a read (what the controller would run were it to take no notice of this list) */
+diff --git a/drivers/storage/ufs/hakios.ufshc.h b/drivers/storage/ufs/hakios.ufshc.h
+index 7098d3e..c359b7e 100644
+--- a/drivers/storage/ufs/hakios.ufshc.h
++++ b/drivers/storage/ufs/hakios.ufshc.h
+@@ -164,6 +164,16 @@ const struct ufshc_unit *ufshc_unit(uint8_t lun);
+ int ufshc_open_window(uint8_t lun, uint64_t first_lba, uint64_t blocks);
+ int ufshc_write(uint8_t lun, uint64_t offset, const uint8_t *src, uint64_t len);
+ int ufshc_sync(void);
++
++/* what the unit said to the last command of an ufshc_rpmb_read(), for the log: no byte of any message */
++struct ufshc_rpmb_said {
++	uint8_t command;                /* 0x03, 0xb5 or 0xa2: the last one sent; 0: none */
++	uint8_t tries;                  /* of the whole read */
++	uint8_t ocs;                    /* the controller's status */
++	uint8_t response[16];           /* the response's header: [2] unit, [6] response, [7] status, [12..15] residual */
++	uint8_t key, asc, ascq;         /* the sense, if any */
++};
++int ufshc_rpmb_read(const uint8_t *frame, uint8_t *answer, uint32_t bytes, struct ufshc_rpmb_said *said);
+ int ufshc_selftest_refusal(uint8_t lun, uint64_t lba);
+ 
+ /* ufs=3 (hakios.ufs.c): own mode on the S9 with the loader's block service as reference and fallback */
+diff --git a/drivers/storage/ufs/hakios.ufshc_upiu.h b/drivers/storage/ufs/hakios.ufshc_upiu.h
+index b3efcea..ec46b1b 100644
+--- a/drivers/storage/ufs/hakios.ufshc_upiu.h
++++ b/drivers/storage/ufs/hakios.ufshc_upiu.h
+@@ -45,6 +45,11 @@
+ #define UPIU_FLAG_WRITE     0x20
+ #define LUN_WELL_KNOWN      0x80
+ #define LUN_DEVICE          0xd0                /* the UFS device well-known unit */
++#define LUN_RPMB            0xc4                /* the RPMB well-known unit */
++#define RPMB_FRAME          512u                /* one RPMB message */
++#define RPMB_FRAMES_MAX     64u
++#define RPMB_ASK_COUNTER    0x0002u             /* a message's kind, its last two bytes: read the write counter */
++#define RPMB_ASK_READ       0x0004u             /* read data. (1: program the key, 3: write data, 5: a write's result: never sent) */
+ #define QUERY_READ          0x01                /* query functions */
+ #define QUERY_WRITE         0x81
+ #define QOP_READ_DESC       0x01
+@@ -67,6 +72,7 @@ struct hc_cmd {
+ struct hc_policy {
+ 	uint32_t read_luns;                     /* the general units reads may go to */
+ 	bool control;                           /* own mode: NOP, query reads, START STOP UNIT (ACTIVE) to the device */
++	bool rpmb;                              /* own mode, while ufshc_rpmb_read() asks: a read's message to RPMB, and its answer */
+ 	bool device_init;                       /* own mode, enabling QEMU's controller: SET FLAG fDeviceInit */
+ 	bool window;                            /* own mode: writes into [w_first, w_first + w_blocks) of w_lun */
+ 	uint8_t w_lun;
+@@ -131,6 +137,45 @@ hc_protected(const struct hc_policy *p, uint8_t lun, uint64_t lba, uint64_t bloc
+ 	return NULL;
+ }
+ 
++/*
++ * What an RPMB message asks. A read of RPMB also starts with a message to the unit, so the command alone does not tell a read
++ * from a write: the message does. Only the two that change nothing pass.
++ */
++static const char *
++hc_rpmb_refusal(const uint8_t *frame)
++{
++	uint32_t kind = (uint32_t)frame[RPMB_FRAME - 2] << 8 | frame[RPMB_FRAME - 1];
++
++	return kind == RPMB_ASK_COUNTER || kind == RPMB_ASK_READ ? NULL : "an RPMB message other than a read's";
++}
++
++/* SECURITY PROTOCOL OUT and IN as Samsung's kernel sends them to RPMB (protocol 0xEC, 0x0001), and what a unit attention needs */
++static const char *
++hc_rpmb_command_refusal(const uint8_t *upiu, uint32_t dd)
++{
++	const uint8_t *cdb = upiu + 16;
++	uint32_t expected = be32(upiu + 12), flags = upiu[1];
++
++	switch (cdb[0]) {
++	case 0xb5:
++	case 0xa2:
++		if (cdb[1] != 0xec || cdb[2] != 0 || cdb[3] != 1 || cdb[4] != 0 || cdb[5] != 0 || be32(cdb + 6) != expected ||
++		    be32(cdb + 10) != 0 || cdb[14] != 0 || cdb[15] != 0) {
++			return "not RPMB's security protocol";
++		}
++		if (cdb[0] == 0xb5) {
++			return dd == UTRD_DD_OUT && flags == UPIU_FLAG_WRITE && expected == RPMB_FRAME ? NULL :
++			       "a message to RPMB that is not one frame";
++		}
++		return dd == UTRD_DD_IN && flags == UPIU_FLAG_READ && expected != 0 && expected % RPMB_FRAME == 0 &&
++		       expected <= RPMB_FRAMES_MAX * RPMB_FRAME ? NULL : "an answer from RPMB that is not whole frames";
++	case 0x03:
++		return dd == UTRD_DD_IN && flags == UPIU_FLAG_READ && expected == 18 && cdb[4] == 18 ? NULL : "REQUEST SENSE of another length";
++	default:
++		return "a command RPMB is not sent";
++	}
++}
++
+ static const char *
+ hc_refusal(const uint8_t *upiu, uint32_t dw0, const struct hc_policy *p, bool any_command_type)
+ {
+@@ -184,6 +229,9 @@ hc_refusal(const uint8_t *upiu, uint32_t dw0, const struct hc_policy *p, bool an
+ 		return dd == UTRD_DD_NONE && flags == 0 && cdb[1] == 0 && cdb[2] == 0 && cdb[3] == 0 && cdb[4] == 0x10 &&
+ 		       cdb[5] == 0 ? NULL : "START STOP UNIT other than to ACTIVE";
+ 	}
++	if (lun == LUN_RPMB && p->rpmb && p->control) {
++		return hc_rpmb_command_refusal(upiu, dd);
++	}
+ 	if (lun & LUN_WELL_KNOWN) {
+ 		return "a well-known logical unit";
+ 	}
+@@ -308,6 +356,20 @@ hc_make_scsi(struct hc_cmd *c, uint8_t lun, uint8_t tag, const uint8_t *cdb, uin
+ 	c->dw0 = UTRD_CT_UFS | (data_in ? UTRD_DD_IN : UTRD_DD_NONE);
+ }
+ 
++/* RPMB's SECURITY PROTOCOL OUT (one frame to the unit) or IN (bytes from it) */
++static void
++hc_make_rpmb(struct hc_cmd *c, uint8_t tag, bool out, uint32_t bytes)
++{
++	uint8_t cdb[12] = { out ? 0xb5 : 0xa2, 0xec, 0, 1 };
++
++	put_be32(cdb + 6, bytes);
++	hc_make_scsi(c, LUN_RPMB, tag, cdb, sizeof(cdb), bytes);
++	if (out) {
++		c->upiu[1] = UPIU_FLAG_WRITE;
++		c->dw0 = UTRD_CT_UFS | UTRD_DD_OUT;
++	}
++}
++
+ static void
+ hc_make_tur(struct hc_cmd *c, uint8_t lun, uint8_t tag)
+ {
+diff --git a/socs/exynos9810/include/hakios.exynos9810_mem.h b/socs/exynos9810/include/hakios.exynos9810_mem.h
+index 72d8dc7..5bb863a 100644
+--- a/socs/exynos9810/include/hakios.exynos9810_mem.h
++++ b/socs/exynos9810/include/hakios.exynos9810_mem.h
+@@ -14,7 +14,8 @@
+  *   0xCC000000 - 0xCD042FFF   the panel's framebuffer, UEFI's (1440 x 2960 x 4)
+  *   0xD0000000 - 0xD3FFFFFF   the loader's moved payload and the panic log (xnuloader/loader.c, payload_home)
+  *   0xD4000000 - 0xD6FFFFFF   the DECON's scan-out buffers: fb_flip's two, fb_dpp's three (hakios.exynos_dpu.c)
+- *   0xD7000000 - 0xD7FFFFFF   the display's pool for fb_zc's surfaces, its first part: one slot of 12 MB
++ *   0xD7000000 - 0xD7FEFFFF   the display's pool for fb_zc's surfaces, its first part: one slot of 12 MB
++ *   0xD7FF0000 - 0xD7FFFFFF   the secure world's RPMB requests (hakios.exynos_srpmb.h): its own once given, until a restart
+  *   0xD8000000 - 0xD9FFFFFF   the front camera's ring, still and picture (hakios.exynos_camera.c); its first 16 MB also
+  *                             the iris camera's raw frame and picture (hakios.exynos_iris.c: the two never run together)
+  *   0xDA000000 - 0xDA3FFFFF   UFS's own-mode list, descriptors and buffers (hakios.ufshc.c, ufs=3)
+@@ -53,7 +54,9 @@
+ #define EXYNOS9810_MEM_DPU_SCAN_PA      0xD4000000ULL   /* the scan-out buffers */
+ #define EXYNOS9810_MEM_DPU_SCAN_END     0xD7000000ULL
+ #define EXYNOS9810_MEM_DPU_POOL0_PA     0xD7000000ULL   /* fb_zc's surfaces: one slot */
+-#define EXYNOS9810_MEM_DPU_POOL0_END    0xD8000000ULL
++#define EXYNOS9810_MEM_DPU_POOL0_END    0xD7FF0000ULL
++#define EXYNOS9810_MEM_SRPMB_PA         0xD7FF0000ULL   /* the secure world's RPMB requests */
++#define EXYNOS9810_MEM_SRPMB_END        0xD8000000ULL
+ #define EXYNOS9810_MEM_CAMERA_PA        0xD8000000ULL   /* the camera's frames */
+ #define EXYNOS9810_MEM_CAMERA_END       0xDA000000ULL
+ #define EXYNOS9810_MEM_UFS_PA           0xDA000000ULL   /* UFS's own mode */
+@@ -81,7 +84,8 @@ _Static_assert(EXYNOS9810_MEM_BEFORE(MFC, FB), "exynos9810 memory: the video dec
+ _Static_assert(EXYNOS9810_MEM_BEFORE(FB, PAYLOAD), "exynos9810 memory: UEFI's framebuffer runs into the payload");
+ _Static_assert(EXYNOS9810_MEM_BEFORE(PAYLOAD, DPU_SCAN), "exynos9810 memory: the payload runs into the display's buffers");
+ _Static_assert(EXYNOS9810_MEM_BEFORE(DPU_SCAN, DPU_POOL0), "exynos9810 memory: the display's buffers run into its pool");
+-_Static_assert(EXYNOS9810_MEM_BEFORE(DPU_POOL0, CAMERA), "exynos9810 memory: the display's pool runs into the camera's");
++_Static_assert(EXYNOS9810_MEM_BEFORE(DPU_POOL0, SRPMB), "exynos9810 memory: the display's pool runs into the RPMB requests'");
++_Static_assert(EXYNOS9810_MEM_BEFORE(SRPMB, CAMERA), "exynos9810 memory: the RPMB requests' runs into the camera's");
+ _Static_assert(EXYNOS9810_MEM_BEFORE(CAMERA, UFS), "exynos9810 memory: the camera's runs into UFS's");
+ _Static_assert(EXYNOS9810_MEM_BEFORE(UFS, DPU_POOL1), "exynos9810 memory: UFS's runs into the display's pool");
+ _Static_assert(EXYNOS9810_MEM_BEFORE(DPU_POOL1, WIFI_DMA), "exynos9810 memory: the display's pool runs into Wi-Fi's");
+diff --git a/tools/ufshc_upiu_test.c b/tools/ufshc_upiu_test.c
+index 9a80bef..ff013c9 100644
+--- a/tools/ufshc_upiu_test.c
++++ b/tools/ufshc_upiu_test.c
+@@ -9,15 +9,15 @@
+  *   - the builders: hc_make_rw gives READ(10)/WRITE(10) while the range fits 32 bits and 65535 blocks, (16) beyond,
+  *     with the LBA, the length, the expected byte count and the data direction read back as they were asked for, at
+  *     the edges (2^32 - 1, 2^32, 65535 and 65536 blocks); hc_make_tur, hc_make_scsi, hc_make_query lay out their bytes;
+- *   - hand-made commands under six policies (shared mode, own mode with a window, own mode enabling QEMU's
+- *     controller, ufs=3's fences, read only, a window on a unit never written), each with the answer it must get;
++ *   - hand-made commands under nine policies (shared mode, own mode with a window, own mode enabling QEMU's
++ *     controller, ufs=3's fences, read only, a window on a unit never written, a window at the top, the RPMB unit being read), each with the answer it must get;
+  *   - every command the builders make for reads and writes all over a window and the ranges around it, against what the
+  *     window and the fences allow, worked out here independently, including windows and fences at the top of the
+  *     64-bit block space, where a sum would wrap;
+  *   - 4,000,000 commands made from those by a fixed-seed mutator, under every policy: whatever passes must satisfy
+  *     the rules that matter for the flash -- never data to the device while read only, a write only inside the
+  *     window, on its unit, outside every fence and never on a unit never written, a read only of a unit reads may go
+- *     to, no well-known unit but the device unit's START STOP UNIT to ACTIVE in own mode, no query that writes but
++ *     to, no well-known unit but the device unit's START STOP UNIT to ACTIVE in own mode and, only while the RPMB unit is read, that unit's three commands, no query that writes but
+  *     fDeviceInit while enabling, only the operations on the list, and the expected length always the blocks' --
+  *     and hc_refusal never reads past the 32 bytes of the UPIU (the sanitizer).
+  */
+@@ -51,7 +51,7 @@ static const struct hc_deny fences[] = {
+ 	{ .lun = 0, .first = UINT64_MAX - 9, .blocks = 10, .what = "protected: the last ten blocks" },
+ };
+ 
+-enum { P_SHARED, P_OWN, P_ENABLING, P_FENCED, P_RO, P_DENIED_UNIT, P_TOP, P_COUNT };
++enum { P_SHARED, P_OWN, P_ENABLING, P_FENCED, P_RO, P_DENIED_UNIT, P_TOP, P_RPMB, P_RPMB_SHARED, P_COUNT };
+ 
+ static struct hc_policy pol[P_COUNT] = {
+ 	[P_SHARED] = { .read_luns = 1 },
+@@ -65,9 +65,12 @@ static struct hc_policy pol[P_COUNT] = {
+ 	/* a window that ends at the very top of the block space, with the last ten blocks fenced */
+ 	[P_TOP] = { .read_luns = 1, .control = true, .window = true, .w_lun = 0, .w_first = UINT64_MAX - 999,
+ 		    .w_blocks = 1000, .deny = fences, .ndeny = 3 },
++	/* own mode while the RPMB unit is read, and the same permission where it must count for nothing */
++	[P_RPMB] = { .read_luns = 3, .control = true, .window = true, .w_lun = 0, .w_first = 4000, .w_blocks = 2000, .rpmb = true },
++	[P_RPMB_SHARED] = { .read_luns = 1, .rpmb = true },
+ };
+ 
+-static const char *const pol_name[P_COUNT] = { "shared", "own", "enabling", "fenced", "read only", "denied unit", "top" };
++static const char *const pol_name[P_COUNT] = { "shared", "own", "enabling", "fenced", "read only", "denied unit", "top", "RPMB read", "shared, RPMB read" };
+ 
+ /* ---- what a command says, read here independently of the header ---- */
+ 
+@@ -277,6 +280,34 @@ test_by_hand(void)
+ 	}
+ }
+ 
++/* ---- the RPMB unit: a read's two commands and nothing else, and of messages only the two that read ---- */
++
++static void
++test_rpmb(void)
++{
++	struct hc_cmd c;
++	uint8_t frame[RPMB_FRAME];
++
++	for (int p = 0; p < P_COUNT; p++) {
++		for (uint32_t bytes = 0; bytes <= 70 * 512; bytes += 256) {
++			for (int out = 0; out <= 1; out++) {
++				hc_make_rpmb(&c, 5, out, bytes);
++				bool want = p == P_RPMB && (out ? bytes == 512 : bytes != 0 && bytes % 512 == 0 && bytes <= 64 * 512);
++				CHECK(passes(c.upiu, c.dw0, p) == want, "%s: %s RPMB, %u bytes", pol_name[p], out ? "to" : "from", bytes);
++			}
++		}
++	}
++	hc_make_rpmb(&c, 5, true, 512);
++	CHECK(c.upiu[1] == UPIU_FLAG_WRITE && c.upiu[2] == 0xc4 && c.dw0 == (UTRD_CT_UFS | UTRD_DD_OUT) &&
++	    memcmp(c.upiu + 16, "\xb5\xec\0\1\0\0\0\0\2\0\0\0\0\0\0\0", 16) == 0, "hc_make_rpmb: a message");
++	for (unsigned kind = 0; kind < 0x10000; kind++) {
++		memset(frame, 0xff, sizeof(frame));
++		frame[510] = (uint8_t)(kind >> 8);
++		frame[511] = (uint8_t)kind;
++		CHECK((hc_rpmb_refusal(frame) == NULL) == (kind == 2 || kind == 4), "an RPMB message of kind %#x", kind);
++	}
++}
++
+ /* ---- every write the builders make, around the window and the fences ---- */
+ 
+ static void
+@@ -334,6 +365,16 @@ keeps_the_rules(const uint8_t *u, uint32_t dw0, int pi)
+ 	}
+ 	CHECK(type == UPIU_COMMAND, "%s: transaction type %02x passes", pol_name[pi], type);
+ 	CHECK((u[4] & 0x0f) == 0, "%s: a command set other than SCSI passes", pol_name[pi]);
++	if (lun == 0xc4) {
++		uint64_t length = rd_be(cdb + 6, 4);
++		bool protocol = cdb[1] == 0xec && rd_be(cdb + 2, 4) == 0x00010000 && length == expected && length % 512 == 0 && length != 0;
++		CHECK(p->rpmb && p->control && !p->ro && (
++		    (cdb[0] == 0xb5 && protocol && length == 512 && dd == UTRD_DD_OUT && flags == UPIU_FLAG_WRITE) ||
++		    (cdb[0] == 0xa2 && protocol && length <= 32768 && dd == UTRD_DD_IN && flags == UPIU_FLAG_READ) ||
++		    (cdb[0] == 0x03 && dd == UTRD_DD_IN && expected == 18)),
++		    "%s: the RPMB unit, operation %02x, %llu bytes passes", pol_name[pi], cdb[0], (unsigned long long)expected);
++		return;
++	}
+ 	if (lun & LUN_WELL_KNOWN) {
+ 		CHECK(p->control && lun == LUN_DEVICE && cdb[0] == 0x1b && cdb[4] == 0x10 && dd == UTRD_DD_NONE,
+ 		    "%s: well-known unit %02x, operation %02x passes", pol_name[pi], lun, cdb[0]);
+@@ -380,7 +421,7 @@ keeps_the_rules(const uint8_t *u, uint32_t dw0, int pi)
+ static void
+ test_mutated(void)
+ {
+-	struct hc_cmd seeds[8];
++	struct hc_cmd seeds[10];
+ 	unsigned long passed = 0;
+ 
+ 	hc_make_rw(&seeds[0], 0, 1, 4000, 8, true);
+@@ -393,11 +434,13 @@ test_mutated(void)
+ 	hc_make_scsi(&seeds[6], 0, 4, sync10, sizeof(sync10), 0);
+ 	static const uint8_t ssu[6] = { 0x1b, 0, 0, 0, 0x10, 0 };
+ 	hc_make_scsi(&seeds[7], LUN_DEVICE, 5, ssu, sizeof(ssu), 0);
++	hc_make_rpmb(&seeds[8], 5, true, 512);
++	hc_make_rpmb(&seeds[9], 5, false, 1024);
+ 
+ 	for (unsigned long n = 0; n < 4000000; n++) {
+ 		/* exactly the 32 bytes of the UPIU, on the heap, so that the sanitizer stops any read past them */
+ 		uint8_t *u = malloc(32);
+-		const struct hc_cmd *s = &seeds[next() % 8];
++		const struct hc_cmd *s = &seeds[next() % 10];
+ 		uint32_t dw0 = s->dw0;
+ 
+ 		memcpy(u, s->upiu, 32);
+@@ -426,6 +469,7 @@ main(void)
+ {
+ 	test_builders();
+ 	test_by_hand();
++	test_rpmb();
+ 	test_windows();
+ 	test_mutated();
+ 	printf("ufshc_upiu_test: %lu checks, %lu failed\n", checks, failures);
